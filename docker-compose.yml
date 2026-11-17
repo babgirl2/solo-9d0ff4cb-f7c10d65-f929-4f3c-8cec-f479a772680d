@@ -8,6 +8,8 @@ services:
       - "8001:8001"
     environment:
       DB_PATH: /data/receiver.db
+      # 失败入账后多久仍无有效回滚即超时（秒），默认 24h；自测可调小，如 ROLLBACK_TIMEOUT_SECONDS=3
+      ROLLBACK_TIMEOUT_SECONDS: "${ROLLBACK_TIMEOUT_SECONDS:-86400}"
     volumes:
       - receiver_data:/data
     restart: unless-stopped

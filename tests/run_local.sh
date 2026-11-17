@@ -6,16 +6,19 @@
 #   tests/run_local.sh test             启动并运行完整自测（含停机/重启场景）
 #   tests/run_local.sh clean            停止并删除本地数据
 # 环境变量：PY（Python 解释器，默认 /tmp/rn-venv/bin/python，不存在则回退 python3）
+#           ROLLBACK_TIMEOUT_SECONDS（接收端失败→超时判定阈值，本地自测默认 3 秒）
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${PY:-/tmp/rn-venv/bin/python}"
 [ -x "$PY" ] || PY=python3
 DATA_DIR="${DATA_DIR:-/tmp/rn-data}"
 LOG_DIR="${LOG_DIR:-/tmp/rn-logs}"
+ROLLBACK_TIMEOUT_SECONDS="${ROLLBACK_TIMEOUT_SECONDS:-3}"
 mkdir -p "$DATA_DIR" "$LOG_DIR"
 
 start_receiver() {
-  DB_PATH="$DATA_DIR/receiver.db" nohup "$PY" -m uvicorn app.main:app \
+  DB_PATH="$DATA_DIR/receiver.db" ROLLBACK_TIMEOUT_SECONDS="$ROLLBACK_TIMEOUT_SECONDS" \
+    nohup "$PY" -m uvicorn app.main:app \
     --host 127.0.0.1 --port 8001 --app-dir "$ROOT/receiver" \
     >>"$LOG_DIR/receiver.log" 2>&1 &
 }
@@ -32,6 +35,7 @@ case "${1:-}" in
   stop-all) stop_receiver; stop_sender ;;
   stop-receiver) stop_receiver ;;
   start-receiver) start_receiver ;;
+  restart-receiver) stop_receiver; sleep 1; start_receiver ;;
   restart-sender) stop_sender; sleep 1; start_sender ;;
   clean) stop_receiver; stop_sender; rm -rf "$DATA_DIR" ;;
   test)
@@ -42,7 +46,8 @@ case "${1:-}" in
     RN_HOOK_STOP_RECEIVER="$ROOT/tests/run_local.sh stop-receiver" \
     RN_HOOK_START_RECEIVER="$ROOT/tests/run_local.sh start-receiver" \
     RN_HOOK_RESTART_SENDER="$ROOT/tests/run_local.sh restart-sender" \
+    RN_HOOK_RESTART_RECEIVER="$ROOT/tests/run_local.sh restart-receiver" \
     python3 "$ROOT/tests/selftest.py" --lifecycle
     ;;
-  *) echo "用法: $0 {start-all|stop-all|stop-receiver|start-receiver|restart-sender|clean|test}"; exit 1 ;;
+  *) echo "用法: $0 {start-all|stop-all|stop-receiver|start-receiver|restart-receiver|restart-sender|clean|test}"; exit 1 ;;
 esac

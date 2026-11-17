@@ -1,10 +1,14 @@
 """发布值班发送端。
 
-职责：登记“部署完成通知”，调用审计接收端接口，并仅凭接收端回执确认送达。
+职责：登记两类通知（失败发布 / 回滚通知），调用审计接收端接口，
+并仅凭接收端回执确认送达。回滚通知必须填写所关联的失败发布号。
+
 原则：
 - 发送前先把“已发出、结果未知（待核）”落库，进程崩溃也不会丢失该事实；
 - 只有拿到接收端内容一致的回执才置为“已确认”，绝不虚报成功；
-- 丢回执 / 接收端不可达 / 发送端重启后，均可凭接收端回执核对补账。
+- 丢回执 / 接收端不可达 / 发送端重启后，均可凭接收端回执核对补账；
+- 同键更换关联目标（回滚改指其他失败发布）会被接收端拒绝并在本端标记冲突，
+  原通知不被篡改，旧通知仍可重新投递与核对。
 """
 from __future__ import annotations
 
@@ -34,15 +38,21 @@ STATUS_ACKED = "ACKED"            # 已确认：收到接收端内容一致的�
 STATUS_CONFLICT = "CONFLICT"      # 冲突：同环境同发布号在接收端已存在不同内容
 
 VALID_SIMULATE = {"lose_response", "slow"}
+VALID_KINDS = {"failure", "rollback"}
 
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def content_hash(env: str, release_no: str, result: str) -> str:
+def content_hash(env: str, release_no: str, kind: str, target_release_no: str | None) -> str:
     canonical = json.dumps(
-        {"env": env, "release_no": release_no, "result": result},
+        {
+            "env": env,
+            "release_no": release_no,
+            "kind": kind,
+            "target_release_no": target_release_no,
+        },
         ensure_ascii=False,
         sort_keys=True,
     )
@@ -67,7 +77,8 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 env TEXT NOT NULL,
                 release_no TEXT NOT NULL,
-                result TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                target_release_no TEXT,
                 content_hash TEXT NOT NULL,
                 status TEXT NOT NULL,
                 attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -80,6 +91,11 @@ def init_db() -> None:
             )
             """
         )
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(notifications)").fetchall()}
+        if "kind" not in cols:
+            conn.execute("ALTER TABLE notifications ADD COLUMN kind TEXT NOT NULL DEFAULT 'failure'")
+        if "target_release_no" not in cols:
+            conn.execute("ALTER TABLE notifications ADD COLUMN target_release_no TEXT")
     finally:
         conn.close()
 
@@ -99,6 +115,32 @@ def set_fields(conn: sqlite3.Connection, nid: int, **fields) -> None:
         f"UPDATE notifications SET {cols}, updated_at=? WHERE id=?",
         (*fields.values(), now_iso(), nid),
     )
+
+
+def validate(env: str, release_no: str, kind: str, target: str | None):
+    env, release_no, kind = env.strip(), release_no.strip(), kind.strip()
+    target = target.strip() if target else None
+    if not env or not release_no:
+        return None, JSONResponse(status_code=400,
+                                  content={"detail": "env / release_no 均不能为空"})
+    if len(env) > 64 or len(release_no) > 64:
+        return None, JSONResponse(status_code=400,
+                                  content={"detail": "字段长度不能超过 64 字符"})
+    if kind not in VALID_KINDS:
+        return None, JSONResponse(status_code=400,
+                                  content={"detail": f"kind 仅支持：{sorted(VALID_KINDS)}"})
+    if kind == "rollback":
+        if not target:
+            return None, JSONResponse(
+                status_code=400,
+                content={"detail": "回滚通知必须填写失败发布号（target_release_no）"})
+        if len(target) > 64:
+            return None, JSONResponse(status_code=400,
+                                      content={"detail": "target_release_no 长度不能超过 64 字符"})
+    elif target is not None:
+        return None, JSONResponse(status_code=400,
+                                  content={"detail": "失败通知不允许携带 target_release_no"})
+    return (env, release_no, kind, target), None
 
 
 # ---------------- 核心动作 ----------------
@@ -123,7 +165,12 @@ def do_send(nid: int, simulate: str | None = None) -> tuple[int, dict]:
         )
 
         # 2) 调用接收端
-        payload = {"env": row["env"], "release_no": row["release_no"], "result": row["result"]}
+        payload = {
+            "env": row["env"],
+            "release_no": row["release_no"],
+            "kind": row["kind"],
+            "target_release_no": row["target_release_no"],
+        }
         if simulate:
             payload["simulate"] = simulate
         try:
@@ -174,7 +221,7 @@ def do_reconcile(nid: int) -> tuple[int, dict]:
             return 200, out
 
         if resp.status_code == 404:
-            # 接收端明确无此记录：未送达，可安全重发
+            # 接收端明确无此记录：未送达，可安全重发（旧通知仍能投递）
             if row["status"] == STATUS_UNCERTAIN:
                 set_fields(conn, nid, status=STATUS_PENDING, last_error=None)
             out = fetch_dict(conn, nid)
@@ -235,7 +282,8 @@ app = FastAPI(title="发布值班发送端", lifespan=lifespan)
 class NotificationIn(BaseModel):
     env: str
     release_no: str
-    result: str
+    kind: str = "failure"          # failure | rollback
+    target_release_no: str | None = None  # 仅 rollback 需要
 
 
 @app.get("/api/health")
@@ -245,14 +293,13 @@ def health():
 
 @app.post("/api/notifications")
 def create_notification(body: NotificationIn):
-    """登记通知。同 (env, release_no) 同内容幂等去重，内容不同报 409 冲突。"""
-    env, release_no, result = body.env.strip(), body.release_no.strip(), body.result.strip()
-    if not env or not release_no or not result:
-        return JSONResponse(status_code=400, content={"detail": "env / release_no / result 均不能为空"})
-    if len(env) > 64 or len(release_no) > 64 or len(result) > 64:
-        return JSONResponse(status_code=400, content={"detail": "字段长度不能超过 64 字符"})
+    """登记通知。同 (env, release_no) 同内容幂等去重，内容不同（含改关联目标）报 409。"""
+    validated, err = validate(body.env, body.release_no, body.kind, body.target_release_no)
+    if err is not None:
+        return err
+    env, release_no, kind, target = validated
 
-    ch = content_hash(env, release_no, result)
+    ch = content_hash(env, release_no, kind, target)
     conn = connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -267,15 +314,16 @@ def create_notification(body: NotificationIn):
                     out["deduplicated"] = True
                     return JSONResponse(status_code=200, content=out)
                 return JSONResponse(status_code=409, content={
-                    "detail": "相同环境与发布号已存在不同内容",
+                    "detail": "相同环境与发布号已存在不同内容（同键更换关联目标视为冲突）",
                     "existing": row_to_dict(row),
                 })
             now = now_iso()
             cur = conn.execute(
                 """INSERT INTO notifications
-                   (env, release_no, result, content_hash, status, attempt_count, created_at, updated_at)
-                   VALUES (?,?,?,?,?,0,?,?)""",
-                (env, release_no, result, ch, STATUS_PENDING, now, now),
+                   (env, release_no, kind, target_release_no, content_hash,
+                    status, attempt_count, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,0,?,?)""",
+                (env, release_no, kind, target, ch, STATUS_PENDING, now, now),
             )
             nid = cur.lastrowid
             conn.execute("COMMIT")
@@ -305,7 +353,8 @@ def list_notifications():
 @app.post("/api/notifications/{nid}/send")
 def send_notification(nid: int, simulate: str | None = Query(default=None)):
     if simulate is not None and simulate not in VALID_SIMULATE:
-        return JSONResponse(status_code=400, content={"detail": f"simulate 仅支持：{sorted(VALID_SIMULATE)}"})
+        return JSONResponse(status_code=400,
+                            content={"detail": f"simulate 仅支持：{sorted(VALID_SIMULATE)}"})
     code, payload = do_send(nid, simulate)
     return JSONResponse(status_code=code, content=payload)
 

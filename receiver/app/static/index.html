@@ -3,54 +3,164 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>审计接收端 · 回执台账</title>
+<title>审计接收端 · 失败发布回滚台账</title>
 <style>
   body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #f4f6f8; color: #1f2933; }
   header { background: #3e4c59; color: #fff; padding: 14px 24px; }
   header h1 { font-size: 18px; margin: 0; }
   header p { margin: 4px 0 0; font-size: 12px; color: #cbd2d9; }
-  main { max-width: 980px; margin: 20px auto; padding: 0 16px; }
+  main { max-width: 1180px; margin: 20px auto; padding: 0 16px; }
   .card { background: #fff; border: 1px solid #e4e7eb; border-radius: 8px; padding: 16px 20px; margin-bottom: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 12px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #eef1f4; }
-  th { color: #7b8794; font-weight: 600; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #eef1f4; vertical-align: top; }
+  th { color: #7b8794; font-weight: 600; white-space: nowrap; }
   code { background: #eef1f4; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
   .muted { color: #9aa5b1; font-size: 12px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; white-space: nowrap; }
+  .b-PENDING_ROLLBACK { background: #fff3cd; color: #8a6d1a; }
+  .b-ROLLED_BACK { background: #d9f2e3; color: #1c7c43; }
+  .b-TIMEOUT { background: #f5d7d3; color: #a6372b; }
+  .b-CONFLICT { background: #fdecea; color: #c0392b; }
+  .b-ORPHAN { background: #e1f0ff; color: #0967d2; }
+  .k-failure { background: #fdecea; color: #c0392b; }
+  .k-rollback { background: #e1f0ff; color: #0967d2; }
+  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+  input[type=text] { padding: 6px 9px; border: 1px solid #cbd2d9; border-radius: 6px; font-size: 13px; }
+  button { background: #0967d2; color: #fff; border: 0; border-radius: 6px; padding: 7px 14px; font-size: 13px; cursor: pointer; }
+  button.ghost { background: #e4e7eb; color: #1f2933; }
+  .envgroup { font-weight: 700; font-size: 14px; margin: 14px 0 6px; color: #3e4c59; }
+  .sub { font-size: 12px; color: #52606d; }
+  .warn { color: #a6372b; font-size: 12px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>审计接收端 · 回执台账</h1>
-  <p>相同「环境+发布号」的同内容重试只记一次；内容不同返回 409 冲突。本页每 3 秒自动刷新。</p>
+  <h1>审计接收端 · 失败发布回滚台账</h1>
+  <p>回执永久留账、一条不丢；状态在读取时按已提交回执实时推导，乱序入账 / 重试 / 重启后列表始终与回执一致。本页每 3 秒自动刷新。</p>
 </header>
 <main>
   <section class="card">
-    <p class="muted">
-      接口：<code>POST /api/receipts</code>（body 可带 <code>"simulate":"lose_response"</code> 模拟入库后丢响应，
-      或 <code>"slow"</code> 模拟慢回执）· <code>GET /api/receipts?env=...&amp;release_no=...</code> 查询回执
-    </p>
+    <div class="toolbar">
+      <h2 style="margin:0;flex:1">失败发布结案视图（按环境）</h2>
+      <input type="text" id="env-filter" placeholder="按环境过滤，如 prod">
+      <button id="btn-filter">过滤</button>
+      <button class="ghost" id="btn-clear">全部</button>
+    </div>
+    <div id="cases"></div>
+  </section>
+
+  <section class="card">
+    <h2>原始回执留账（不可变）</h2>
     <table>
-      <thead><tr><th>ID</th><th>环境</th><th>发布号</th><th>结果</th><th>入账时间 (UTC)</th></tr></thead>
+      <thead><tr><th>回执ID</th><th>环境</th><th>类型</th><th>发布号</th><th>关联失败发布</th><th>入账时间 (UTC)</th><th>内容哈希（前 12 位）</th></tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </section>
 </main>
 <script>
-function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
-async function load() {
-  const r = await fetch("/api/receipts");
-  const data = await r.json();
+const STATUS_LABEL = {
+  PENDING_ROLLBACK: "待回滚",
+  ROLLED_BACK: "已回滚",
+  TIMEOUT: "超时",
+  CONFLICT: "关联冲突",
+};
+const KIND_LABEL = { failure: "失败发布", rollback: "回滚" };
+
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+async function getJson(url) {
+  const r = await fetch(url);
+  if (!r.ok) return null;
+  return r.json();
+}
+
+function fmtAge(sec) {
+  if (sec < 60) return sec + " 秒";
+  if (sec < 3600) return Math.floor(sec / 60) + " 分钟";
+  if (sec < 86400) return Math.floor(sec / 3600) + " 小时";
+  return (sec / 86400).toFixed(1) + " 天";
+}
+
+async function loadCases() {
+  const env = document.getElementById("env-filter").value.trim();
+  const data = await getJson("/api/cases" + (env ? "?env=" + encodeURIComponent(env) : ""));
+  const root = document.getElementById("cases");
+  root.innerHTML = "";
+  if (!data) { root.textContent = "加载失败"; return; }
+
+  if (data.orphan_rollbacks && data.orphan_rollbacks.length) {
+    const d = document.createElement("div");
+    d.className = "warn";
+    d.textContent = "注意：有 " + data.orphan_rollbacks.length +
+      " 条回滚通知先于其失败发布入账（待关联回滚），失败发布到账后将自动归位：" +
+      data.orphan_rollbacks.map(r => r.env + "/" + r.release_no + "→" + r.target_release_no).join("；");
+    root.appendChild(d);
+  }
+
+  const groups = {};
+  for (const c of data.items || []) (groups[c.env] = groups[c.env] || []).push(c);
+  const envs = Object.keys(groups).sort();
+  if (!envs.length) {
+    root.innerHTML = '<p class="muted">暂无失败发布回执</p>';
+    return;
+  }
+  for (const e of envs) {
+    const h = document.createElement("div");
+    h.className = "envgroup";
+    h.textContent = "环境：" + e;
+    root.appendChild(h);
+    const table = document.createElement("table");
+    table.innerHTML =
+      "<thead><tr><th>失败发布号</th><th>状态</th><th>失败回执</th><th>关联回滚回执</th><th>已滞留</th><th>SLA</th></tr></thead>";
+    const tbody = document.createElement("tbody");
+    for (const c of groups[e]) {
+      const tr = document.createElement("tr");
+      const fr = c.failure_receipt;
+      const rb = (c.rollback_receipts || []).map(r =>
+        '#' + r.id + ' <span class="sub">发布 ' + esc(r.release_no) + ' @ ' + esc(r.received_at) + '</span>'
+      ).join("<br>") || '<span class="muted">无</span>';
+      const sla = c.sla_breached
+        ? '<span class="warn">已突破 24h SLA</span>'
+        : '<span class="sub">' + (c.timeout_seconds / 3600) + 'h 内</span>';
+      tr.innerHTML =
+        "<td>" + esc(c.release_no) + "</td>" +
+        '<td><span class="badge b-' + c.status + '">' + (STATUS_LABEL[c.status] || c.status) +
+          (c.closed ? ' <span class="sub">（已结案）</span>' : "") + "</span></td>" +
+        '<td>#' + fr.id + ' <span class="sub">@ ' + esc(fr.received_at) + '</span></td>' +
+        "<td>" + rb + "</td>" +
+        '<td class="sub">' + fmtAge(c.age_seconds) + "</td>" +
+        "<td>" + sla + "</td>";
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    root.appendChild(table);
+  }
+}
+
+async function loadReceipts() {
+  const data = await getJson("/api/receipts");
   const tbody = document.getElementById("rows");
   tbody.innerHTML = "";
-  for (const n of (data.items || [])) {
+  for (const n of (data?.items || [])) {
     const tr = document.createElement("tr");
-    tr.innerHTML = "<td>" + n.id + "</td><td>" + esc(n.env) + "</td><td>" + esc(n.release_no) +
-      "</td><td>" + esc(n.result) + "</td><td class='muted'>" + esc(n.received_at) + "</td>";
+    const target = n.kind === "rollback" ? esc(n.target_release_no || "") : "—";
+    tr.innerHTML =
+      "<td>" + n.id + "</td><td>" + esc(n.env) + "</td>" +
+      '<td><span class="badge k-' + n.kind + '">' + (KIND_LABEL[n.kind] || n.kind) + "</span></td>" +
+      "<td>" + esc(n.release_no) + "</td><td>" + target + "</td>" +
+      '<td class="muted">' + esc(n.received_at) + "</td>" +
+      "<td><code>" + esc((n.content_hash || "").slice(0, 12)) + "</code></td>";
     tbody.appendChild(tr);
   }
 }
-load();
-setInterval(load, 3000);
+
+function loadAll() { loadCases(); loadReceipts(); }
+document.getElementById("btn-filter").onclick = loadCases;
+document.getElementById("btn-clear").onclick = () => { document.getElementById("env-filter").value = ""; loadCases(); };
+document.getElementById("env-filter").addEventListener("keydown", e => { if (e.key === "Enter") loadCases(); });
+loadAll();
+setInterval(loadAll, 3000);
 </script>
 </body>
 </html>
